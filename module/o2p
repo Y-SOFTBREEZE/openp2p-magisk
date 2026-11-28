@@ -233,7 +233,13 @@ notify_post() {
     body=$1
     ci=$(ui_intent 2>/dev/null)
     comp=$(printf '%s' "$ci" | sed -n 's/^activity -n //p')
-    if notify_dex "$body" "$comp"; then NMSG="通知已发出（常驻）"; return 0; fi
+    if notify_dex "$body" "$comp"; then
+        # 老版本用 cmd 发的那条归属 com.android.shell，跟 dex 这条 tag 相同但包不同，
+        # 不撤掉会一直挂在那儿
+        cmd notification cancel "$NTAG" >/dev/null 2>&1
+        NMSG="通知已发出（常驻）"
+        return 0
+    fi
     # root 发出的通知归属 android 包，有的 ROM 直接丢弃它。Magisk 的 su 能以 shell
     # （uid 2000）身份执行，归属 com.android.shell，跟普通应用通知一样。KernelSU 不认
     # 这个语法，会失败并自动落到下一档。
