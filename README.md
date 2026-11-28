@@ -13,10 +13,9 @@
 - Token 一行：密码框，已配置过时占位符写「token 已配置」；输入框里**有内容时**右侧才出现小眼睛，点一下看明文，空着说明已经配好了，没什么可看的
 - 「管理页」整行跳系统浏览器打开 console.openp2p.cn
 - 「运行日志」默认折叠，折叠时露一行最新日志；展开后有刷新 / 清空 / 诊断 / 导出
-- **常驻通知**开关（默认开），开启后通知栏常驻一条连接状态，详见下面「常驻通知」一节
 - **模块更新**一行：检查新版本，查到后一键下载安装，重启生效。目前只有手动检查，没有定时自动更新
 - 页面开着时每 5 秒自己刷一次状态，不用手动点；每 30 秒拉一次完整信息（网卡、版本号）
-- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r21`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
+- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r22`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
 
 模块列表里那一行描述会跟着状态变：`[运行中] Xiaomi 14 · v3.25.14`、`[已停止]`、`[未配置 Token]`，不用点进去也知道跑没跑。
 
@@ -80,9 +79,9 @@ su -c o2p node auto             # 解锁，恢复按机型自动命名
 | `o2p link` | 有没有到服务端的 ESTABLISHED 连接（0=通 1=断），守护和界面都用它 |
 | `o2p start` / `o2p stop` / `o2p restart` | 手动控制 |
 | `o2p autostart on` / `off` | 开机自启开关（界面里也有同一个开关） |
-| `o2p notify on` / `off` / `test` | 常驻通知开关，`test` 立刻发一条并回显系统返回的结果 |
 | `o2p update check` | 查 GitHub 上最新模块版本，输出 `cur/latest/new/url` |
 | `o2p update install` | 下载并交给 ksud（或 magisk）安装，重启后生效 |
+| `o2p reboot` | 重启手机。界面装完更新后那颗按钮调的也是它 |
 | `o2p log [行数]` | 看日志，默认 60 行 |
 | `o2p clearlog` | 清空两份日志（客户端 + 守护） |
 | `o2p diag` | 环境、进程、DNS、最近日志，一眼看出卡在哪 |
@@ -155,58 +154,9 @@ su -c o2p log 100  # 是不是卡在 ReadMessage timeout 循环，还是根本�
 /data/adb/modules/openp2p/      模块本体，升级时整体替换
 /data/adb/openp2p/config.json   配置，升级不丢
 /data/adb/openp2p/autostart     开机自启开关（on / off）
-/data/adb/openp2p/notify        常驻通知开关（on / off），没有这个文件当开启
 /data/adb/openp2p/log/          openp2p.log（客户端日志）、service.log（守护进程日志）
 /data/adb/openp2p/update/       更新检查结果和下载下来的 zip
 ```
-
-## 常驻通知
-
-分两条路，优先走第一条：
-
-**1. 模块自带的 `notify.dex`（默认）**
-
-`cmd notification post` 是 AOSP 的通用调试命令，参数里根本没有 ongoing（`FLAG_ONGOING_EVENT`），发出来的通知一定能划掉——这不是调参能解决的。真正的常驻只能自己构造 `Notification` 对象，所以模块里带了一个 4 KB 的 dex，守护用 root 跑：
-
-```
-CLASSPATH=/data/adb/modules/openp2p/notify.dex app_process /system/bin o2p.Notify "<正文>" "<包名>/<类名>"
-```
-
-它跟普通 App 一样调 `NotificationManager.notify`，因此可以：
-
-- `setOngoing(true)`——**系统层面划不掉**，清理通知时也不会被清掉
-- `IMPORTANCE_LOW` + `setSound(null)`——每 30 秒刷新正文不会响
-- contentIntent 指向管理器主界面，**点通知直接进模块页**
-- 客户端停止 / 关闭开关时 `o2p.Notify --cancel` 撤掉，不会留一条假的「运行中」
-
-拿 Context 依次试两条：`ContextImpl.createSystemContext`（轻，只建 Context，不 attach 进程）、`ActivityThread.systemMain`（会走 attach，在非 system_server 进程里常抛 `Unable to create application`）。都失败就完全绕开 Context，用 binder 直接调 `INotificationManager`（自己建静音渠道 + 手工构造 Notification），通知照样常驻，只是点它不跳转——PendingIntent 必须要 Context。
-
-源码在 `tools/notify/o2p/Notify.java`，重新编译：`scripts/build-notify.sh`（需要 JDK + Android SDK build-tools，产物是 `module/notify.dex`）。
-
-**2. 退回 `cmd notification post`**
-
-dex 跑不起来时（ROM 不允许 root 起 app_process、SELinux 拒绝、没有 app_process）自动降级，判定规则：返回码 0 且输出里没有 `usage:` / `Exception` / `Error`。不能要求输出为空——这台小米成功时会打印 `posting: Notification(channel=shell_cmd ...)`；也不能只看返回码——遇到不认识的参数它同样返回 0，只打一段 usage。
-
-这条路没有 ongoing，通知能划掉，靠守护每 30 秒重发补回来（最多 30 秒自己回来）。发送顺序：`su - shell -c` 切 shell 身份 → 带 `-o` → 不带 `-o` → 最朴素。
-
-**正文**
-
-不显示设备名，显示真正会变的：
-
-- 连着：`已连接 1 小时 6 分 · 共享 10Mbps · 192.168.6.245`
-- 断了：`重连中 · 已断开 3 分钟`
-
-「已连接多久」由 `run/up_since` 记起点（连上就写，断了就删），跟界面上的状态是同一套判据（`/proc/net/tcp` 里的 ESTABLISHED）。
-
-**开关与诊断**
-
-界面里「常驻通知」右边有「测试」按钮，命令行等价 `su -c o2p notify test`。它会依次试：自带 dex → `su - shell` → 带 `-o` → 不带 `-o` → 最朴素，再给 `dumpsys notification` 里的记录数、`shell_cmd` 渠道的 importance、两个包的 `POST_NOTIFICATION` appops 状态。appops 是 `deny` / `ignore` 时自动改成 `allow`。
-
-判据：
-
-- `自带 dex -> 成功（真常驻，划不掉）`：走的就是第一条路，应该划不掉。
-- `自带 dex -> rc=... java.lang...`：dex 这条路在这台机器上不通，已退回第二条，看下面的结果。
-- `通知进了系统，看不到就是被系统折叠或关了通知权限`：去 设置 → 通知与状态栏 → 应用通知管理 → 右上角显示系统应用 → 找 `Shell` / `Android 系统`，把「允许通知」打开。
 
 ## 日志回收
 
@@ -224,11 +174,11 @@ dex 跑不起来时（ROM 不允许 root 起 app_process、SELinux 拒绝、没�
 https 请求先做正常证书校验，只有报证书错误（`/etc/ssl/certs` 为空时 curl 必然报这个）才退回 `-k` 重试一次；网络超时不重试，免得白等。失败时界面和命令行会原样贴出 curl 的报错，不再只说一句「查询失败」。
 
 - 查到新版本后按钮变成「更新」，点了下载并调 `ksud module install`（Magisk 环境退到 `magisk --install-module`）
-- 装到 `modules_update`，**重启手机才生效**，对正在跑的进程没有影响
+- 装到 `modules_update`，**重启手机才生效**，对正在跑的进程没有影响。装完后那颗按钮直接变成「重启」，点一下走 `o2p reboot`，不用再去别处找重启
 - 下载走设备的 `curl`，没有就试 `busybox wget`；两个都没有会在界面直接说明，只能去 Releases 页手动下
 - 用 `curl` 前先校验下载到的文件头是 `PK\x03\x04`，防止拿到代理的错误页
 
-这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r21`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
+这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r22`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
 
 ## 卸载
 

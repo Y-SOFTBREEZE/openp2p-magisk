@@ -39,7 +39,6 @@ for f in "$WORK/customize.sh" "$WORK/service.sh" "$WORK/uninstall.sh" "$WORK/act
     chmod 755 "$f"
 done
 chmod 644 "$WORK/module.prop" "$WORK/config.default.json" "$WORK/system/etc/resolv.conf" \
-          "$WORK/notify.dex" \
           "$WORK/META-INF/com/google/android/updater-script" "$WORK/webroot/index.html"
 chmod 755 "$WORK/webroot"
 

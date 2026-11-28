@@ -25,7 +25,7 @@ O2P=
 for d in /data/adb/openp2p/o2p /data/adb/modules/openp2p/o2p; do
     [ -x "$d" ] && { O2P=$d; break; }
 done
-[ -n "$O2P" ] || echo "$(date '+%F %T') 找不到 o2p 脚本，通知与日志回收都用不了" >> "$SUPLOG"
+[ -n "$O2P" ] || echo "$(date '+%F %T') 找不到 o2p 脚本，日志回收用不了" >> "$SUPLOG"
 
 OFFF=$DATA/run/offline_since
 
@@ -34,7 +34,7 @@ link_up() {
     "$O2P" link >/dev/null 2>&1
 }
 
-# 通知和日志回收都实现在 o2p 里，这里只负责在对的时机叫一次
+# 日志回收实现在 o2p 里，这里只负责在对的时机叫一次
 o2p_call() {
     [ -n "$O2P" ] || return 0
     "$O2P" "$@" >/dev/null 2>&1
@@ -108,7 +108,6 @@ while [ ! -f "$STOPF" ]; do
     down=0
     up=1
     tick=0
-    o2p_call notify-push
     while kill -0 "$CPID" 2>/dev/null; do
         sleep 10
         kill -0 "$CPID" 2>/dev/null || break
@@ -119,14 +118,12 @@ while [ ! -f "$STOPF" ]; do
             if [ "$up" = 0 ]; then
                 up=1
                 desc
-                o2p_call notify-push
             fi
         else
             if [ "$up" = 1 ]; then
                 up=0
                 date +%s > "$OFFF"
                 desc
-                o2p_call notify-push
             fi
             down=$((down + 1))
             if [ "$down" -ge 18 ]; then
@@ -137,10 +134,7 @@ while [ ! -f "$STOPF" ]; do
                 break
             fi
         fi
-        # 半分钟重发一次通知：正文里的「已连接 N 分钟」要自己走，不能等状态变化；
-        # 机型不支持 ongoing 时（退回 cmd 那条路）被划掉的通知也靠这个补回来。
-        # 用 dex 发的那种本身划不掉，重发只是刷新正文。
-        if [ $((tick % 3)) = 0 ]; then o2p_call notify-push force; fi
+        # 一分钟回收一次日志
         if [ $((tick % 6)) = 0 ]; then o2p_call rotate; fi
     done
     wait "$CPID"
@@ -153,5 +147,4 @@ while [ ! -f "$STOPF" ]; do
 done
 
 rm -f "$PIDF" "$OFFF"
-o2p_call notify-push
 echo "$(date '+%F %T') 守护循环结束" >> "$SUPLOG"

@@ -149,16 +149,6 @@
         white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%}
   .tval.hot{color:var(--acc);font-weight:500}
   .sbtn.sm{width:auto;height:34px;padding:0 14px;font-size:13px;border-radius:10px}
-  /* 通知测试/开关的结果就地显示在这，不用去日志里翻 */
-  .tnote{margin-top:8px;font-size:12px;line-height:1.55;color:var(--dim);word-break:break-all;
-         white-space:pre-wrap}
-  .tnote.bad{color:#e07b6a}
-  /* 自动更新的间隔选择：原生 select，点了弹系统选择器 */
-  .tsel{height:34px;max-width:126px;padding:0 8px;border-radius:10px;
-        border:1px solid var(--line);background:var(--field);color:var(--fg);
-        font:13px/1 inherit;font-family:inherit;outline:none;text-align:center;
-        -webkit-appearance:none;appearance:none}
-  .tsel:disabled{opacity:.45}
 
   /* 页脚：GitHub 入口 + 我们自己的修订号（上游版本号在右上角） */
   .ft{display:flex;align-items:center;justify-content:center;gap:9px;
@@ -289,12 +279,6 @@
       <button class="sbtn" id="save" type="button">保存</button>
     </div>
     <div class="trow">
-      <span class="tlbl">常驻通知</span>
-      <button class="sbtn sm" id="ntest" type="button">测试</button>
-      <span class="sw"><input type="checkbox" id="notif"><i></i></span>
-    </div>
-    <div class="tnote" id="nval" hidden></div>
-    <div class="trow">
       <span class="tlbl">模块更新</span>
       <span class="tval" id="updval"></span>
       <button class="sbtn sm" id="upd" type="button">检查</button>
@@ -357,7 +341,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var dot = $('dot'), runText = $('runText'), ver = $('ver'), node = $('node'),
       meta = $('meta'), logEl = $('log'), tk = $('tk'), nm = $('nm'), busy = $('busy'), autoEl = $('auto'),
-      notifEl = $('notif'), upd = $('upd'), updVal = $('updval'), nval = $('nval'),
+      upd = $('upd'), updVal = $('updval'),
       nrow = $('nrow'), nedit = $('nedit'),
       logWrap = $('logwrap'), logToggle = $('logtoggle'), preview = $('preview');
 
@@ -526,7 +510,6 @@
     // 右上角是 openp2p 自己的版本号；「-r5」是我们的模块修订号，放页脚
     $('mver').textContent = s.mver ? '模块 v' + s.mver : '';
     autoEl.checked = s.autostart !== '0';
-    notifEl.checked = s.notify !== '0';
     syncEye();
     syncUpd(s);
   }
@@ -536,6 +519,15 @@
   function syncUpd(s) {
     if (updBusy) { return; }
     var tag = s.updtag ? String(s.updtag).replace(/^v/, '') : '';
+    // 装好了但还没重启：按钮就是「重启」，重启前一直这样
+    if (s.updreboot) {
+      updNew = 2;
+      updTag = String(s.updreboot).replace(/^v/, '');
+      updVal.textContent = '已安装，重启生效';
+      updVal.className = 'tval hot';
+      upd.textContent = '重启';
+      return;
+    }
     if (s.updnew === '1' && tag) {
       updNew = 1;
       updTag = tag;
@@ -565,7 +557,7 @@
   }
 
   function setLocked(v) {
-    ['save', 'start', 'stop', 'restart', 'reload', 'clear', 'diag', 'export', 'auto', 'notif', 'ntest',
+    ['save', 'start', 'stop', 'restart', 'reload', 'clear', 'diag', 'export', 'auto',
      'pen', 'nmok', 'nmno'].forEach(function (id) {
       $(id).disabled = v;
     });
@@ -741,55 +733,6 @@
     act('autostart ' + (on ? 'on' : 'off'), '保存设置');
   });
 
-  // 常驻通知：写标记 + 立刻发/撤一条，不用重启客户端。
-  // 结果就地显示在开关下面，不只靠一闪而过的 toast：失败时能直接看到系统返回的原话。
-  function showNval(txt, bad) {
-    var t = (txt || '').trim();
-    nval.hidden = !t;
-    nval.textContent = t;
-    nval.className = bad ? 'tnote bad' : 'tnote';
-  }
-
-  notifEl.addEventListener('change', function () {
-    var on = notifEl.checked;
-    if (running) { notifEl.checked = !on; return; }
-    running = true;
-    setLocked(true);
-    showBusy('保存设置');
-    o2p('notify ' + (on ? 'on' : 'off')).then(function (r) {
-      var out = ((r.out || '') + (r.err || '')).replace(/\r/g, '').trim();
-      var last = out.split('\n').filter(Boolean).pop() || '';
-      return refresh().then(function () {
-        running = false;
-        setLocked(false);
-        showBusy('');
-        showNval(last, r.code !== 0);
-        toast(last || (on ? '已开启' : '已关闭'));
-        if (r.code !== 0) {
-          openLog();
-          logEl.className = '';
-          logEl.textContent = out;
-        }
-      });
-    });
-  });
-
-  // 四种发送方式挨个试，再问系统里有没有这条记录，用来分清「发不出去」和「发了看不到」
-  $('ntest').addEventListener('click', function () {
-    if (running) { return; }
-    running = true;
-    setLocked(true);
-    showBusy('测试通知');
-    o2p('notify test', 30000).then(function (r) {
-      var out = ((r.out || '') + (r.err || '')).replace(/\r/g, '').trim();
-      running = false;
-      setLocked(false);
-      showBusy('');
-      showNval(out, r.code !== 0);
-      toast(out.split('\n').filter(Boolean).pop() || '测试完成');
-    });
-  });
-
   function checkUpd(silent) {
     if (updBusy) { return Promise.resolve(); }
     updBusy = true;
@@ -845,8 +788,8 @@
       if (r.code === 0) {
         updVal.textContent = '已安装，重启生效';
         updVal.className = 'tval hot';
-        upd.textContent = '已完成';
-        upd.disabled = true;
+        upd.textContent = '重启';
+        updNew = 2;
         toast(last || '已安装');
         return;
       }
@@ -859,9 +802,22 @@
     });
   }
 
+  function doReboot() {
+    if (running) { return; }
+    if (!confirm('重启手机？')) { return; }
+    running = true;
+    setLocked(true);
+    showBusy('重启中');
+    // 重启会直接掐断 shell，不用等返回
+    o2p('reboot', 5000);
+    setTimeout(function () { showBusy(''); }, 4000);
+  }
+
   upd.addEventListener('click', function () {
     if (updBusy) { return; }
-    if (updNew === 1) { doUpdate(); } else { checkUpd(false); }
+    if (updNew === 2) { doReboot(); }
+    else if (updNew === 1) { doUpdate(); }
+    else { checkUpd(false); }
   });
 
   $('clear').addEventListener('click', function () { act('clearlog', '清空中'); });
