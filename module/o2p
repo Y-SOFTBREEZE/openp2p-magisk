@@ -135,53 +135,76 @@ notify_state() {
     [ "$(cat "$NOTIF" 2>/dev/null)" = "off" ] && echo 0 || echo 1
 }
 
-# 真正发一条。系统接受返回 0，否则把报错留在 NMSG 里。
-# -o（ongoing）是 Android 13+ 才有的选项，老系统会报错，退回去发一条可划掉的。
+# 发一条。判成功的标准是「返回码 0 且没有输出」：这台小米的 cmd 遇到不认识的参数
+# 会打印一整段 usage 却返回 0，只看 rc 会误判成功（r16 的 -o 就是这么被吃掉的，
+# 四种写法里第一档就"成功"退出，后面根本没试）。
+NOTIFY_LAST=
+
+try_post() {
+    o=$("$@" 2>&1)
+    rc=$?
+    if [ "$rc" = 0 ] && [ -z "$o" ]; then return 0; fi
+    case "$o" in
+        *usage:*|*flags:*) NOTIFY_LAST="cmd 不认这组参数" ;;
+        *) NOTIFY_LAST=$(printf '%s' "$o" | tr -d '\r' | tail -n 2 | tr '\n' ' ') ;;
+    esac
+    return 1
+}
+
 notify_post() {
-    e=$(cmd notification post -S bigtext -t OpenP2P -o "$NTAG" "$1" 2>&1) && return 0
-    e2=$(cmd notification post -S bigtext -t OpenP2P "$NTAG" "$1" 2>&1) && return 0
+    NOTIFY_LAST=
+    # uid 0 发出去的通知归属 android 包，MIUI 常把它当系统噪音折叠掉。能切到 shell
+    # （uid 2000）就以 shell 身份发，归属 com.android.shell，更接近普通应用通知。
+    if command -v setpriv >/dev/null 2>&1; then
+        try_post setpriv --reuid 2000 --regid 2000 --clear-groups \
+                  cmd notification post -S bigtext -t OpenP2P "$NTAG" "$1" && return 0
+    fi
+    # -o（ongoing，划不掉）只有 Android 13+ 有；不支持时会打 usage，自动落到下一档
+    try_post cmd notification post -S bigtext -t OpenP2P -o "$NTAG" "$1" && return 0
+    try_post cmd notification post -S bigtext -t OpenP2P "$NTAG" "$1" && return 0
     # 有的 ROM 只认最朴素的 post <tag> <text>
-    e3=$(cmd notification post "$NTAG" "$1" 2>&1) && return 0
+    try_post cmd notification post "$NTAG" "$1" && return 0
     # 还有的只在显式指定用户时才发得出去
-    e4=$(cmd --user 0 notification post -S bigtext -t OpenP2P "$NTAG" "$1" 2>&1) && return 0
-    NMSG=$(printf '%s' "${e4:-${e3:-${e2:-$e}}}" | tr -d '\r' | tail -n 2 | tr '\n' ' ')
-    [ -n "$NMSG" ] || NMSG="通知没发出去"
+    try_post cmd --user 0 notification post -S bigtext -t OpenP2P "$NTAG" "$1" && return 0
+    NMSG=${NOTIFY_LAST:-通知没发出去}
     return 1
 }
 
 # 自检：四种写法各试一遍，再问系统里到底有没有这条记录。
-# 能分开「发不出去」和「发到了但被 ROM 藏起来」这两种情况。
+# 能把「参数不被支持」「权限被关」「发到了但被 ROM 藏起来」分开。
 notify_probe() {
     body="OpenP2P 通知测试 $(date '+%H:%M')"
     echo "uid=$(id -u)"
     command -v cmd >/dev/null 2>&1 || { echo "系统里没有 cmd，这个 ROM 发不了通知"; return 1; }
     # MIUI / HyperOS 有时把 shell（甚至 android 包）的通知权限设成 deny/ignore，
-    # 命令照样返回 0，通知栏什么都没有。这里先看一眼，被关了就改成 allow。
+    # 命令照样返回 0，通知栏什么都没有。被关了就先改成 allow。
     for pkg in android com.android.shell; do
         v=$(cmd appops get "$pkg" POST_NOTIFICATION 2>/dev/null | tr -d '\r' \
             | grep -o 'allow\|deny\|ignore\|default' | head -n1)
         echo "appops $pkg POST_NOTIFICATION = ${v:-查不到}"
         if [ "$v" = "deny" ] || [ "$v" = "ignore" ]; then
-            cmd appops set "$pkg" POST_NOTIFICATION allow >/dev/null 2>&1 && echo "  已改成 allow，再试一次"
+            cmd appops set "$pkg" POST_NOTIFICATION allow >/dev/null 2>&1 && echo "  已改成 allow"
         fi
     done
-    ok=1
-    p() {
+    step() {
         d=$1; shift
-        o=$(cmd "$@" 2>&1); rc=$?
-        printf '%s -> rc=%s %s\n' "$d" "$rc" "$(printf '%s' "$o" | tr -d '\r' | tr '\n' ' ')"
-        return $rc
+        o=$("$@" 2>&1); rc=$?
+        if [ "$rc" = 0 ] && [ -z "$o" ]; then echo "$d -> 成功"; return 0; fi
+        case "$o" in
+            *usage:*|*flags:*) echo "$d -> 这档不支持" ;;
+            *) echo "$d -> rc=$rc $(printf '%s' "$o" | tr -d '\r' | tr '\n' ' ' | cut -c1-160)" ;;
+        esac
+        return 1
     }
-    if p "post -o" notification post -S bigtext -t OpenP2P -o "$NTAG" "$body"; then ok=0; fi
-    if [ "$ok" = 1 ]; then
-        if p "post" notification post -S bigtext -t OpenP2P "$NTAG" "$body"; then ok=0; fi
+    ok=1
+    if command -v setpriv >/dev/null 2>&1; then
+        step "以 shell 身份" setpriv --reuid 2000 --regid 2000 --clear-groups \
+             cmd notification post -S bigtext -t OpenP2P "$NTAG" "$body" && ok=0
     fi
-    if [ "$ok" = 1 ]; then
-        if p "post 朴素" notification post "$NTAG" "$body"; then ok=0; fi
-    fi
-    if [ "$ok" = 1 ]; then
-        if p "post --user 0" --user 0 notification post -S bigtext -t OpenP2P "$NTAG" "$body"; then ok=0; fi
-    fi
+    step "带 -o"    cmd notification post -S bigtext -t OpenP2P -o "$NTAG" "$body" && ok=0
+    step "不带 -o"  cmd notification post -S bigtext -t OpenP2P "$NTAG" "$body" && ok=0
+    step "最朴素"   cmd notification post "$NTAG" "$body" && ok=0
+    step "--user 0" cmd --user 0 notification post -S bigtext -t OpenP2P "$NTAG" "$body" && ok=0
     n=0
     if command -v dumpsys >/dev/null 2>&1; then
         n=$(dumpsys notification --noredact 2>/dev/null | grep -c 'OpenP2P')
@@ -189,12 +212,12 @@ notify_probe() {
     echo "系统里带 OpenP2P 的通知记录：${n} 条"
     if [ "$ok" = 0 ]; then
         if [ "${n:-0}" -gt 0 ]; then
-            echo "通知进了系统，看不到就是被系统折叠或关了通知权限"
+            echo "通知已进系统，下拉通知栏应该能看到，找不到就是被折叠或关了权限"
         else
             echo "命令返回成功，但系统里查不到这条通知"
         fi
     else
-        echo "四种写法都失败，这台 ROM 不允许 shell 发通知"
+        echo "四种写法都不认，这台 ROM 不允许 shell 发通知"
     fi
 }
 
@@ -203,6 +226,12 @@ notify_probe() {
 notify_push() {
     NMSG=
     [ "$(notify_state)" = "1" ] || return 0
+    # 发送实现改过（老版本把 usage 当成功），老的内容缓存作废，重发一次
+    mkdir -p "$DATA/run"
+    if [ "$(cat "$DATA/run/notify_ver" 2>/dev/null)" != "2" ]; then
+        rm -f "$NOTIFBODY"
+        echo 2 > "$DATA/run/notify_ver"
+    fi
     if ! command -v cmd >/dev/null 2>&1; then
         NMSG="系统里没有 cmd 命令，发不了通知"
         return 1
