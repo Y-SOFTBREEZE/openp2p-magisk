@@ -16,7 +16,7 @@
 - **常驻通知**开关（默认开），开启后通知栏常驻一条连接状态，详见下面「常驻通知」一节
 - **模块更新**一行：检查新版本，查到后一键下载安装，重启生效。目前只有手动检查，没有定时自动更新
 - 页面开着时每 5 秒自己刷一次状态，不用手动点；每 30 秒拉一次完整信息（网卡、版本号）
-- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r18`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
+- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r19`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
 
 模块列表里那一行描述会跟着状态变：`[运行中] Xiaomi 14 · v3.25.14`、`[已停止]`、`[未配置 Token]`，不用点进去也知道跑没跑。
 
@@ -162,30 +162,49 @@ su -c o2p log 100  # 是不是卡在 ReadMessage timeout 循环，还是根本�
 
 ## 常驻通知
 
-模块没有 Activity，发不了 `Notification.Builder` 那种带点击跳转的通知，只能借 shell 的 `cmd notification post`，通知归属是 `com.android.shell`。所以：
+分两条路，优先走第一条：
 
-- 通知栏常驻一条 `OpenP2P`，内容随状态变：`运行中 · Xiaomi-14 · 192.168.6.245` / `重连中 · 已断开 2 分钟`
-- 用 `-o`（ongoing）标志，划不掉；Android 13 以下没有这个选项，会退回一条可划掉的
-- **点通知不会回到模块页**，因为 shell 发的通知没有 contentIntent
-- 客户端停了通知自动撤掉，不会留一条假的「运行中」
+**1. 模块自带的 `notify.dex`（默认）**
 
-守护进程每 30 秒看一眼（断开时长要跟着走），**状态文字没变就不重发**，免得 Android 12 及以下没有 ongoing 时重复响铃。开关在模块界面里，也可以 `su -c o2p notify off`。打开开关时会把系统返回的结果直接显示出来（「通知已发出」或具体报错），据此判断是发不出去还是被系统折叠了。
-
-MIUI / HyperOS 可能把 `com.android.shell`（甚至 `android` 包）的通知归类到「系统」里默认折叠，或者 appops 里被设成 `deny` / `ignore`。界面里「常驻通知」右边有个「测试」按钮，点一下会挨个试五种 `cmd notification post` 写法（以 shell 身份、带 `-o`、不带 `-o`、最朴素、`--user 0`），把每次的返回码、`dumpsys notification` 里能查到的记录数、以及两个包的 `POST_NOTIFICATION` appops 状态都显示在开关下面。appops 是 `deny` / `ignore` 时会自动改成 `allow` 再试。
-
-如果不方便点界面，命令行等价：
+`cmd notification post` 是 AOSP 的通用调试命令，参数里根本没有 ongoing（`FLAG_ONGOING_EVENT`），发出来的通知一定能划掉——这不是调参能解决的。真正的常驻只能自己构造 `Notification` 对象，所以模块里带了一个 4 KB 的 dex，守护用 root 跑：
 
 ```
-su -c o2p notify test
+CLASSPATH=/data/adb/modules/openp2p/notify.dex app_process /system/bin o2p.Notify "<正文>" "<包名>/<类名>"
 ```
 
-判定「发成功」的规则：返回码 0，且输出里没有 `usage:` / `Exception` / `Error`。不能要求输出为空：这台小米成功时会打印 `posting: Notification(channel=shell_cmd ...)`；也不能只看返回码：遇到不认识的参数它同样返回 0，只是打一段 usage（`-o` 就是这么被吃掉的）。
+它跟普通 App 一样调 `NotificationManager.notify`，因此可以：
 
-发送顺序：`su - shell -c` 切 shell 身份（Magisk 支持，归属 `com.android.shell`）→ 带 `-o` → 不带 `-o` → 最朴素。root 直接发的通知归属 `android` 包，部分 ROM 会直接丢弃，所以优先切 shell。
+- `setOngoing(true)`——**系统层面划不掉**，清理通知时也不会被清掉
+- `IMPORTANCE_LOW` + `setSound(null)`——每 30 秒刷新正文不会响
+- contentIntent 指向管理器主界面，**点通知直接进模块页**
+- 客户端停止 / 关闭开关时 `o2p.Notify --cancel` 撤掉，不会留一条假的「运行中」
 
-`dumpsys notification` 不用 `--noredact`（部分版本不认这个参数，会返回 usage，看起来像「一条都没有」），并且 post 之后等 1 秒再查。
+源码在 `tools/notify/o2p/Notify.java`，重新编译：`scripts/build-notify.sh`（需要 JDK + Android SDK build-tools，产物是 `module/notify.dex`）。
 
-读到「通知进了系统，看不到就是被系统折叠或关了通知权限」，就去系统设置 → 通知与状态栏 → 应用通知管理，右上角显示系统应用，找 `Shell` 或 `Android 系统`，把「允许通知」打开。读到「四种写法都失败」，说明这个 ROM 完全不允许 shell 发通知，模块这边没有别的入口（模块没有 Activity，发通知只能借 shell）。
+**2. 退回 `cmd notification post`**
+
+dex 跑不起来时（ROM 不允许 root 起 app_process、SELinux 拒绝、没有 app_process）自动降级，判定规则：返回码 0 且输出里没有 `usage:` / `Exception` / `Error`。不能要求输出为空——这台小米成功时会打印 `posting: Notification(channel=shell_cmd ...)`；也不能只看返回码——遇到不认识的参数它同样返回 0，只打一段 usage。
+
+这条路没有 ongoing，通知能划掉，靠守护每 30 秒重发补回来（最多 30 秒自己回来）。发送顺序：`su - shell -c` 切 shell 身份 → 带 `-o` → 不带 `-o` → 最朴素。
+
+**正文**
+
+不显示设备名，显示真正会变的：
+
+- 连着：`已连接 1 小时 6 分 · 共享 10Mbps · 192.168.6.245`
+- 断了：`重连中 · 已断开 3 分钟`
+
+「已连接多久」由 `run/up_since` 记起点（连上就写，断了就删），跟界面上的状态是同一套判据（`/proc/net/tcp` 里的 ESTABLISHED）。
+
+**开关与诊断**
+
+界面里「常驻通知」右边有「测试」按钮，命令行等价 `su -c o2p notify test`。它会依次试：自带 dex → `su - shell` → 带 `-o` → 不带 `-o` → 最朴素，再给 `dumpsys notification` 里的记录数、`shell_cmd` 渠道的 importance、两个包的 `POST_NOTIFICATION` appops 状态。appops 是 `deny` / `ignore` 时自动改成 `allow`。
+
+判据：
+
+- `自带 dex -> 成功（真常驻，划不掉）`：走的就是第一条路，应该划不掉。
+- `自带 dex -> rc=... java.lang...`：dex 这条路在这台机器上不通，已退回第二条，看下面的结果。
+- `通知进了系统，看不到就是被系统折叠或关了通知权限`：去 设置 → 通知与状态栏 → 应用通知管理 → 右上角显示系统应用 → 找 `Shell` / `Android 系统`，把「允许通知」打开。
 
 ## 日志回收
 
@@ -207,7 +226,7 @@ https 请求先做正常证书校验，只有报证书错误（`/etc/ssl/certs` 
 - 下载走设备的 `curl`，没有就试 `busybox wget`；两个都没有会在界面直接说明，只能去 Releases 页手动下
 - 用 `curl` 前先校验下载到的文件头是 `PK\x03\x04`，防止拿到代理的错误页
 
-这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r18`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
+这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r19`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
 
 ## 卸载
 

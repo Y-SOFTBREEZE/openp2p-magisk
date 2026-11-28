@@ -25,6 +25,7 @@ O2P=
 for d in /data/adb/openp2p/o2p /data/adb/modules/openp2p/o2p; do
     [ -x "$d" ] && { O2P=$d; break; }
 done
+[ -n "$O2P" ] || echo "$(date '+%F %T') 找不到 o2p 脚本，通知与日志回收都用不了" >> "$SUPLOG"
 
 OFFF=$DATA/run/offline_since
 
@@ -136,8 +137,10 @@ while [ ! -f "$STOPF" ]; do
                 break
             fi
         fi
-        # 断开时长要跟着走，30 秒刷一次通知；日志回收一分钟看一次就够
-        if [ $((tick % 3)) = 0 ]; then o2p_call notify-push; fi
+        # 半分钟重发一次通知：正文里的「已连接 N 分钟」要自己走，不能等状态变化；
+        # 机型不支持 ongoing 时（退回 cmd 那条路）被划掉的通知也靠这个补回来。
+        # 用 dex 发的那种本身划不掉，重发只是刷新正文。
+        if [ $((tick % 3)) = 0 ]; then o2p_call notify-push force; fi
         if [ $((tick % 6)) = 0 ]; then o2p_call rotate; fi
     done
     wait "$CPID"
