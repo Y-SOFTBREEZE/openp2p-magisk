@@ -41,7 +41,10 @@ iptables -t nat -D POSTROUTING -j OPSDWAN 2>/dev/null
 iptables -t nat -F OPSDWAN 2>/dev/null
 iptables -t nat -X OPSDWAN 2>/dev/null
 
-# 6. 整棵数据目录：config.json（含 token）、log/、run/、o2p 与 openp2p 软链
+# 6. 撤掉常驻通知，不然卸载完了通知栏还挂着一条「运行中」
+command -v cmd >/dev/null 2>&1 && cmd notification cancel openp2p >/dev/null 2>&1
+
+# 7. 整棵数据目录：config.json（含 token）、log/、run/、o2p 与 openp2p 软链
 rm -rf "$DATA"
 
 echo "openp2p 已清理：进程停止，$DATA 已删除"
