@@ -13,7 +13,11 @@
 - Token 一行：密码框，已配置过时占位符写「token 已配置」；输入框里**有内容时**右侧才出现小眼睛，点一下看明文，空着说明已经配好了，没什么可看的
 - 「管理页」整行跳系统浏览器打开 console.openp2p.cn
 - 「运行日志」默认折叠，折叠时露一行最新日志；展开后有刷新 / 清空 / 诊断 / 导出
-- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r5`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
+- **常驻通知**开关（默认开），开启后通知栏常驻一条连接状态，详见下面「常驻通知」一节
+- **模块更新**一行：检查新版本，查到后一键下载安装，重启生效
+- **自动更新**开关加间隔选择（6 小时 / 12 小时 / 每天 / 每周），默认关闭
+- 页面开着时每 5 秒自己刷一次状态，不用手动点；每 30 秒拉一次完整信息（网卡、版本号）
+- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r11`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
 
 模块列表里那一行描述会跟着状态变：`[运行中] Xiaomi 14 · v3.25.14`、`[已停止]`、`[未配置 Token]`，不用点进去也知道跑没跑。
 
@@ -77,6 +81,11 @@ su -c o2p node auto             # 解锁，恢复按机型自动命名
 | `o2p link` | 有没有到服务端的 ESTABLISHED 连接（0=通 1=断），守护和界面都用它 |
 | `o2p start` / `o2p stop` / `o2p restart` | 手动控制 |
 | `o2p autostart on` / `off` | 开机自启开关（界面里也有同一个开关） |
+| `o2p notify on` / `off` | 常驻通知开关，开启后通知栏常驻一条连接状态 |
+| `o2p update check` | 查 GitHub 上最新模块版本，输出 `cur/latest/new/url` |
+| `o2p update install` | 下载并交给 ksud（或 magisk）安装，重启后生效 |
+| `o2p update auto on` / `off` | 自动更新开关，默认关（只能手动检查） |
+| `o2p update interval 6\|12\|24\|168` | 自动更新的检查间隔，单位小时 |
 | `o2p log [行数]` | 看日志，默认 60 行 |
 | `o2p clearlog` | 清空两份日志（客户端 + 守护） |
 | `o2p diag` | 环境、进程、DNS、最近日志，一眼看出卡在哪 |
@@ -149,8 +158,42 @@ su -c o2p log 100  # 是不是卡在 ReadMessage timeout 循环，还是根本�
 /data/adb/modules/openp2p/      模块本体，升级时整体替换
 /data/adb/openp2p/config.json   配置，升级不丢
 /data/adb/openp2p/autostart     开机自启开关（on / off）
+/data/adb/openp2p/notify        常驻通知开关（on / off），没有这个文件当开启
 /data/adb/openp2p/log/          openp2p.log（客户端日志）、service.log（守护进程日志）
+/data/adb/openp2p/update/       更新检查结果和下载下来的 zip
 ```
+
+## 常驻通知
+
+模块没有 Activity，发不了 `Notification.Builder` 那种带点击跳转的通知，只能借 shell 的 `cmd notification post`，通知归属是 `com.android.shell`。所以：
+
+- 通知栏常驻一条 `OpenP2P`，内容随状态变：`运行中 · Xiaomi-14 · 192.168.6.245` / `重连中 · 已断开 2 分钟`
+- 用 `-o`（ongoing）标志，划不掉；Android 13 以下没有这个选项，会退回一条可划掉的
+- **点通知不会回到模块页**，因为 shell 发的通知没有 contentIntent
+- 客户端停了通知自动撤掉，不会留一条假的「运行中」
+
+守护进程每 30 秒刷一次（断开时长要跟着走），连接状态切换时立刻刷。开关在模块界面里，也可以 `su -c o2p notify off`。
+
+MIUI / HyperOS 可能把 `com.android.shell` 的通知归类到「系统」里默认折叠，去系统设置 → 通知管理里把它放开就会常驻显示。
+
+## 日志回收
+
+客户端自己按 `MaxLogSize`（配置里 1 MB）轮转到 `openp2p.log.0`，`service.log` 是守护写的、没人管。`daemon.sh` 每分钟调一次 `o2p rotate`：
+
+- 任一文件超过 256 KB 就保留最后 500 行重写（客户端以 `O_APPEND` 打开，截断后下一次写仍落在末尾，不会写坏）
+- 轮转出来的多份旧文件只留最近一份，其余删掉
+
+## 自动更新
+
+默认**手动**：界面里点「检查」才查（`o2p update check`）。
+
+想让它自己跑，打开「自动更新」开关，右侧选间隔（每 6 小时 / 12 小时 / 每天 / 每周）。开启后守护每 10 分钟看一次到点没有，到点就查、有新版本直接下载并调 `ksud module install`（Magisk 环境退到 `magisk --install-module`），时间戳写在 `update/last`，网络失败也不会每分钟重试。
+
+- 装到 `modules_update`，**重启手机才生效**，对正在跑的进程没有影响
+- 开完自动更新后，界面上「模块更新」那一行仍会显示检测结果，可以随时手动点一次
+- 下载走设备的 `curl`，没有就试 `busybox wget`；两个都没有会在界面直接说明，只能去 Releases 页手动下
+
+这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r12`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
 
 ## 卸载
 

@@ -139,6 +139,21 @@
   .sbtn:active{opacity:.82}
   .sbtn[disabled]{opacity:.35;pointer-events:none}
 
+  /* 开关行：左边文字，右边控件。跟上面的输入行用同一条分隔线 */
+  .trow{display:flex;align-items:center;gap:10px;margin-top:13px;padding-top:13px;
+        border-top:1px solid var(--line)}
+  .tlbl{flex:1 1 auto;min-width:0;font-size:13.5px}
+  .tval{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%}
+  .tval.hot{color:var(--acc);font-weight:500}
+  .sbtn.sm{width:auto;height:34px;padding:0 14px;font-size:13px;border-radius:10px}
+  /* 自动更新的间隔选择：原生 select，点了弹系统选择器 */
+  .tsel{height:34px;max-width:126px;padding:0 8px;border-radius:10px;
+        border:1px solid var(--line);background:var(--field);color:var(--fg);
+        font:13px/1 inherit;font-family:inherit;outline:none;text-align:center;
+        -webkit-appearance:none;appearance:none}
+  .tsel:disabled{opacity:.45}
+
   /* 页脚：GitHub 入口 + 我们自己的修订号（上游版本号在右上角） */
   .ft{display:flex;align-items:center;justify-content:center;gap:9px;
       margin:2px 0 0;padding-bottom:2px;color:var(--dim);font-size:11.5px;letter-spacing:.2px}
@@ -267,6 +282,25 @@
       </span>
       <button class="sbtn" id="save" type="button">保存</button>
     </div>
+    <div class="trow">
+      <span class="tlbl">常驻通知</span>
+      <span class="sw"><input type="checkbox" id="notif"><i></i></span>
+    </div>
+    <div class="trow">
+      <span class="tlbl">模块更新</span>
+      <span class="tval" id="updval"></span>
+      <button class="sbtn sm" id="upd" type="button">检查</button>
+    </div>
+    <div class="trow">
+      <span class="tlbl">自动更新</span>
+      <select class="tsel" id="updint" aria-label="自动更新间隔">
+        <option value="6">每 6 小时</option>
+        <option value="12">每 12 小时</option>
+        <option value="24">每天</option>
+        <option value="168">每周</option>
+      </select>
+      <span class="sw"><input type="checkbox" id="updauto"><i></i></span>
+    </div>
   </section>
 
   <button class="linkbtn" id="mgmt" type="button">
@@ -325,10 +359,13 @@
   var $ = function (id) { return document.getElementById(id); };
   var dot = $('dot'), runText = $('runText'), ver = $('ver'), node = $('node'),
       meta = $('meta'), logEl = $('log'), tk = $('tk'), nm = $('nm'), busy = $('busy'), autoEl = $('auto'),
+      notifEl = $('notif'), upd = $('upd'), updVal = $('updval'),
+      updAuto = $('updauto'), updInt = $('updint'),
       nrow = $('nrow'), nedit = $('nedit'),
       logWrap = $('logwrap'), logToggle = $('logtoggle'), preview = $('preview');
 
   var isOn = false, logOpen = false, lastLine = '';
+  var updBusy = false, updNew = 0, updTag = '', updUrl = '';
 
   function hasKsu() {
     return typeof window.ksu !== 'undefined' && typeof window.ksu.exec === 'function';
@@ -336,7 +373,7 @@
 
   // ksu.exec 的回调形式：ksu.exec(cmd, optionsJson, 全局回调名)，回调 (code, stdout, stderr)
   // 老管理器只有两参 exec(cmd, 回调名)，退回去再试一次；再不行就超时兜底
-  function sh(cmd) {
+  function sh(cmd, ms) {
     return new Promise(function (resolve) {
       if (!hasKsu()) {
         resolve({ code: -1, out: '请从 KernelSU 管理器的模块页「打开」进入此界面', err: '' });
@@ -344,7 +381,7 @@
       }
       var name = '__o2p_cb_' + (++seq);
       var done = false;
-      var timer = setTimeout(function () { finish({ code: -1, out: '执行超时', err: '' }); }, 30000);
+      var timer = setTimeout(function () { finish({ code: -1, out: '执行超时', err: '' }); }, ms || 30000);
 
       function finish(r) {
         if (done) { return; }
@@ -378,12 +415,12 @@
   // /data/adb/openp2p/o2p 是指向模块目录的软链，安装后若指向 modules_update，
   // 重启后那条路径就没了（断链）。所以逐个探测，挑第一个真实存在的。
   // 用变量 + 普通调用，不用 exec：有些管理器的 shell 在 for 里 exec 之后行为不一致
-  function o2p(sub) {
+  function o2p(sub, ms) {
     var probe = 'D=; for d in ' + O2P_PATHS.join(' ') +
       '; do if [ -f "$d" ]; then D="$d"; break; fi; done; ' +
       'if [ -z "$D" ]; then echo "找不到 o2p 脚本，模块可能没装好或软链断了" >&2; exit 127; fi; ' +
       '/system/bin/sh "$D" ' + sub;
-    return sh(probe);
+    return sh(probe, ms);
   }
 
   // 拼进 shell 命令的字符串一律走单引号，名字里有空格（Xiaomi 14）也不会被拆开
@@ -473,24 +510,57 @@
     // 改名的输入框跟着配置走；正在输入时别被后台刷新覆盖
     if (document.activeElement !== nm) { nm.value = s.node || ''; }
 
-    setCell('c-lan', s.lan);
-    setCell('c-pub4', s.pub4);
-    setCell('c-pub6', s.pub6);
-
     var parts = [];
     if (s.sb) { parts.push('共享 ' + s.sb + ' Mbps'); }
     if (isOn && !up) { parts.push(ago(s.offsec)); }
     meta.textContent = parts.join(' · ');
 
+    setPreview(s.last);
+    syncActions();
+
+    // 底下这些只有完整 state 才带（网卡探测要 grep 日志 + 查路由，不能 5 秒跑一次）
+    if (s.net !== '1') { return; }
+    setCell('c-lan', s.lan);
+    setCell('c-pub4', s.pub4);
+    setCell('c-pub6', s.pub6);
+
     var set = s.token && s.token !== '0';
     tk.placeholder = set ? 'token 已配置' : 'token';
     // 右上角是 openp2p 自己的版本号；「-r5」是我们的模块修订号，放页脚
     $('mver').textContent = s.mver ? '模块 v' + s.mver : '';
-    syncEye();
-
-    setPreview(s.last);
     autoEl.checked = s.autostart !== '0';
-    syncActions();
+    notifEl.checked = s.notify !== '0';
+    updAuto.checked = s.updauto === '1';
+    updInt.value = s.updint || '6';
+    updInt.disabled = !updAuto.checked;
+    syncEye();
+    syncUpd(s);
+  }
+
+  // 更新行的展示：没查过 / 已是最新 / 有新版。查过之后以本地状态优先，
+  // 免得 5 秒一次的快速轮询把刚拿到的结果盖回旧值。
+  function syncUpd(s) {
+    if (updBusy) { return; }
+    var tag = s.updtag ? String(s.updtag).replace(/^v/, '') : '';
+    if (s.updnew === '1' && tag) {
+      updNew = 1;
+      updTag = tag;
+      updVal.textContent = '有新版 ' + tag;
+      updVal.className = 'tval hot';
+      upd.textContent = '更新';
+      return;
+    }
+    if (s.updnew === '0') {
+      updNew = 0;
+      updVal.textContent = '已是最新';
+      updVal.className = 'tval';
+      upd.textContent = '重新检查';
+      return;
+    }
+    if (!updTag) {
+      updVal.textContent = '';
+      upd.textContent = '检查';
+    }
   }
 
   // 当前状态做不了的动作置灰，不用文字解释
@@ -501,17 +571,24 @@
   }
 
   function setLocked(v) {
-    ['save', 'start', 'stop', 'restart', 'reload', 'clear', 'diag', 'export', 'auto', 'pen', 'nmok', 'nmno'].forEach(function (id) {
+    ['save', 'start', 'stop', 'restart', 'reload', 'clear', 'diag', 'export', 'auto', 'notif',
+     'updauto', 'updint', 'pen', 'nmok', 'nmno'].forEach(function (id) {
       $(id).disabled = v;
     });
-    if (!v) { syncActions(); }
+    upd.disabled = v || updBusy;
+    if (!v) {
+      syncActions();
+      // 关掉自动更新时，间隔选择器跟着灰掉
+      updInt.disabled = !updAuto.checked;
+    }
   }
 
   var loading = false;
-  function refresh() {
+  // fast=true 走轻量 state：只拿运行/连接/节点/最后一行日志，5 秒轮询用
+  function refresh(fast) {
     if (loading) { return Promise.resolve(false); }
     loading = true;
-    return o2p('state').then(function (r) {
+    return o2p(fast ? 'state fast' : 'state').then(function (r) {
       loading = false;
       if (r.code !== 0) {
         isOn = false;
@@ -674,6 +751,100 @@
     act('autostart ' + (on ? 'on' : 'off'), '保存设置');
   });
 
+  // 常驻通知：写标记 + 立刻发/撤一条，不用重启客户端
+  notifEl.addEventListener('change', function () {
+    var on = notifEl.checked;
+    if (running) { notifEl.checked = !on; return; }
+    act('notify ' + (on ? 'on' : 'off'), '保存设置');
+  });
+
+  // 自动更新默认关。开了以后守护按间隔自己查、自己装，重启才生效
+  updAuto.addEventListener('change', function () {
+    var on = updAuto.checked;
+    if (running) { updAuto.checked = !on; return; }
+    updInt.disabled = !on;
+    act('update auto ' + (on ? 'on' : 'off'), '保存设置');
+  });
+
+  updInt.addEventListener('change', function () {
+    if (running) { return; }
+    act('update interval ' + updInt.value, '保存设置');
+  });
+
+  function checkUpd(silent) {
+    if (updBusy) { return Promise.resolve(); }
+    updBusy = true;
+    upd.disabled = true;
+    if (!silent) { updVal.textContent = '检查中…'; updVal.className = 'tval'; }
+    return o2p('update check', 40000).then(function (r) {
+      updBusy = false;
+      upd.disabled = false;
+      var m = parseState(r.out || '');
+      var msg = ((r.out || '') + (r.err || '')).replace(/\r/g, '').trim();
+      if (r.code !== 0 || !m.latest) {
+        // 后台静默检查失败就什么都不做，别把 state 里已经拿到的版本信息擦掉
+        if (silent) { return; }
+        updVal.textContent = '检查失败';
+        updVal.className = 'tval';
+        upd.textContent = '检查';
+        toast(msg.split('\n').filter(Boolean).pop() || '检查失败');
+        return;
+      }
+      updUrl = m.url || '';
+      updTag = m.latest || '';
+      if (m.new === '1') {
+        updNew = 1;
+        updVal.textContent = '有新版 ' + updTag;
+        updVal.className = 'tval hot';
+        upd.textContent = '更新';
+      } else {
+        updNew = 0;
+        updVal.textContent = '已是最新';
+        updVal.className = 'tval';
+        upd.textContent = '重新检查';
+      }
+    });
+  }
+
+  // 下载十兆的包走 shell，30 秒不够，单独给 5 分钟
+  function doUpdate() {
+    if (running) { return; }
+    if (!confirm('下载并安装 ' + (updTag || '新版本') + '？\n安装后需要重启手机才生效。')) { return; }
+    running = true;
+    updBusy = true;
+    setLocked(true);
+    updVal.textContent = '下载中…';
+    updVal.className = 'tval';
+    showBusy('下载中，别退出界面');
+    o2p('update install', 300000).then(function (r) {
+      var msg = ((r.out || '') + (r.err || '')).replace(/\r/g, '').trim();
+      var last = msg.split('\n').filter(Boolean).pop() || '';
+      running = false;
+      updBusy = false;
+      setLocked(false);
+      showBusy('');
+      if (r.code === 0) {
+        updVal.textContent = '已安装，重启生效';
+        updVal.className = 'tval hot';
+        upd.textContent = '已完成';
+        upd.disabled = true;
+        toast(last || '已安装');
+        return;
+      }
+      updVal.textContent = '更新失败';
+      updVal.className = 'tval';
+      upd.textContent = '重试';
+      openLog();
+      logEl.className = '';
+      logEl.textContent = msg || ('更新失败（退出码 ' + r.code + '）');
+    });
+  }
+
+  upd.addEventListener('click', function () {
+    if (updBusy) { return; }
+    if (updNew === 1) { doUpdate(); } else { checkUpd(false); }
+  });
+
   $('clear').addEventListener('click', function () { act('clearlog', '清空中'); });
 
   // 诊断：环境、进程、DNS、最近日志一次性打出来
@@ -716,12 +887,43 @@
   $('mgmt').addEventListener('click', function () { openExt(MGMT); });
   $('gh').addEventListener('click', function () { openExt(RELEASES); });
 
-  // 从别的应用切回来时刷一次，代替一个「刷新」按钮
+  // 页面开着时每 5 秒自己刷一次，不用手动点。每 6 次（30 秒）跑一次完整 state
+  // 更新网卡和版本，其余走轻量 state，避免一直 grep 日志
+  var pollTimer = null, pollTick = 0;
+  function startPoll() {
+    stopPoll();
+    pollTimer = setInterval(function () {
+      if (document.visibilityState !== 'visible') { return; }
+      if (running || loading || updBusy) { return; }
+      // 正在输入 token 或节点名时不打断
+      if (document.activeElement === nm || document.activeElement === tk) { return; }
+      pollTick++;
+      refresh(pollTick % 6 !== 0);
+    }, 5000);
+  }
+  function stopPoll() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible') { refresh(); }
+    if (document.visibilityState === 'visible') {
+      refresh();
+      startPoll();
+    } else {
+      stopPoll();
+    }
   });
 
-  refresh();
+  refresh().then(function () {
+    // 六小时内只自动查一次更新，GitHub 对匿名请求有速率限制
+    var KEY = 'o2p_upd_at', last = 0;
+    try { last = parseInt(localStorage.getItem(KEY) || '0', 10) || 0; } catch (e) {}
+    if (Date.now() - last > 6 * 3600 * 1000) {
+      try { localStorage.setItem(KEY, String(Date.now())); } catch (e) {}
+      checkUpd(true);
+    }
+    startPoll();
+  });
 })();
 </script>
 </body>

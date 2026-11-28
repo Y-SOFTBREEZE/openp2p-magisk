@@ -33,6 +33,12 @@ link_up() {
     "$O2P" link >/dev/null 2>&1
 }
 
+# 通知和日志回收都实现在 o2p 里，这里只负责在对的时机叫一次
+o2p_call() {
+    [ -n "$O2P" ] || return 0
+    "$O2P" "$@" >/dev/null 2>&1
+}
+
 # 老配置没有这一项，补上；不补的话 -insecure 传不进去，登录会失败
 ensure_cfg() {
     [ -f "$CFG" ] || return 0
@@ -100,21 +106,26 @@ while [ ! -f "$STOPF" ]; do
     # （控制台一直离线、界面一直「运行中」）。连续 3 分钟没连接就整只重启。
     down=0
     up=1
+    tick=0
+    o2p_call notify-push
     while kill -0 "$CPID" 2>/dev/null; do
         sleep 10
         kill -0 "$CPID" 2>/dev/null || break
+        tick=$((tick + 1))
         if link_up; then
             down=0
             rm -f "$OFFF"
             if [ "$up" = 0 ]; then
                 up=1
                 desc
+                o2p_call notify-push
             fi
         else
             if [ "$up" = 1 ]; then
                 up=0
                 date +%s > "$OFFF"
                 desc
+                o2p_call notify-push
             fi
             down=$((down + 1))
             if [ "$down" -ge 18 ]; then
@@ -124,6 +135,13 @@ while [ ! -f "$STOPF" ]; do
                 kill -9 "$CPID" 2>/dev/null
                 break
             fi
+        fi
+        # 断开时长要跟着走，30 秒刷一次通知；日志回收一分钟看一次就够
+        if [ $((tick % 3)) = 0 ]; then o2p_call notify-push; fi
+        if [ $((tick % 6)) = 0 ]; then o2p_call rotate; fi
+        # 每 10 分钟问一次自动更新到点没有。放后台跑，别让 curl 拖住健康检查
+        if [ $((tick % 60)) = 0 ] && [ -n "$O2P" ]; then
+            "$O2P" update run >/dev/null 2>&1 &
         fi
     done
     wait "$CPID"
@@ -136,4 +154,5 @@ while [ ! -f "$STOPF" ]; do
 done
 
 rm -f "$PIDF" "$OFFF"
+o2p_call notify-push
 echo "$(date '+%F %T') 守护循环结束" >> "$SUPLOG"

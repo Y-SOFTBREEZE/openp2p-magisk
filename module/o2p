@@ -122,6 +122,217 @@ daemon_pid() {
     echo "$p"
 }
 
+# ---------------------------------------------------------------- 常驻通知
+# 模块没有 Activity，发不了 Notification.Builder 那种通知，只能借 shell 的
+# `cmd notification post`（calling uid 是 shell，通知归属 com.android.shell）。
+# 它不支持 contentIntent，点通知不会回到模块页，但用来一眼看连接状态够了。
+NOTIF=$DATA/notify
+NTAG=openp2p
+
+notify_state() {
+    [ "$(cat "$NOTIF" 2>/dev/null)" = "off" ] && echo 0 || echo 1
+}
+
+# 每次调用覆盖同 tag 的同一条通知，所以不会堆积
+notify_push() {
+    [ "$(notify_state)" = "1" ] || return 0
+    command -v cmd >/dev/null 2>&1 || return 0
+    if [ -z "$(running)" ]; then
+        cmd notification cancel "$NTAG" >/dev/null 2>&1
+        return 0
+    fi
+    if link_up; then
+        body="运行中 · $(field Node)"
+        ip=$(lan_ip)
+        [ -n "$ip" ] && body="$body · $ip"
+    else
+        since=$(cat "$OFF" 2>/dev/null)
+        if [ -n "$since" ]; then
+            d=$(( $(date +%s) - since ))
+            [ "$d" -ge 0 ] || d=0
+            if [ "$d" -lt 60 ]; then body="重连中 · 已断开 $d 秒"; else body="重连中 · 已断开 $((d / 60)) 分钟"; fi
+        else
+            body="正在连接…"
+        fi
+    fi
+    # -o（ongoing）是 Android 13+ 才有的选项，老系统退回去发一条可划掉的
+    cmd notification post -S bigtext -t OpenP2P -o "$NTAG" "$body" >/dev/null 2>&1 && return 0
+    cmd notification post -S bigtext -t OpenP2P "$NTAG" "$body" >/dev/null 2>&1
+    return 0
+}
+
+set_notify() {
+    case "$1" in
+        on|ON|1)   echo on  > "$NOTIF"; notify_push; echo "常驻通知已开启" ;;
+        off|OFF|0) echo off > "$NOTIF"; cmd notification cancel "$NTAG" >/dev/null 2>&1; echo "常驻通知已关闭" ;;
+        *) echo "用法： o2p notify on|off" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- 日志回收
+# 客户端自己按 MaxLogSize 轮转到 .0，service.log 是守护写的、没人管。
+# 这里只做兜底：单个文件超过阈值就滚一份，老的 .1 直接删，别让 /data 越攒越大。
+LOGROT=262144   # 256 KB
+
+logrotate() {
+    d=$DATA/log
+    for f in "$d/service.log" "$d/openp2p.log"; do
+        [ -f "$f" ] || continue
+        sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+        [ -n "$sz" ] || continue
+        [ "$sz" -gt "$LOGROT" ] || continue
+        # openp2p 以 O_APPEND 打开，截断/重写之后下一次写仍然落在末尾，不会写坏
+        tail -n 500 "$f" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+    done
+    # 历史遗留的多份轮转文件只留最近一份
+    ls -1t "$d"/service.log.* "$d"/openp2p.log.* 2>/dev/null | tail -n +3 | while read -r x; do
+        rm -f "$x"
+    done
+}
+
+# ---------------------------------------------------------------- 模块更新
+GH_REPO=Y-SOFTBREEZE/openp2p-magisk
+UPD=$DATA/update
+
+# Android 上没有 wget，curl 看 ROM。小米这套一般有 /system/bin/curl，
+# 没有的话试 busybox，再没有就只能让用户用浏览器下。
+have_http() {
+    command -v curl >/dev/null 2>&1 && return 0
+    command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx wget && return 0
+    return 1
+}
+
+http_get() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 20 "$1"
+    else
+        busybox wget -q -O - "$1"
+    fi
+}
+
+http_download() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --max-time 300 -o "$2" "$1"
+    else
+        busybox wget -q -O "$2" "$1"
+    fi
+}
+
+# 只解析 latest 里第一个 tag_name 和第一个 zip 资产地址，够用且不依赖 jq
+update_check() {
+    have_http || { echo "设备上没有 curl / busybox，无法联网检查更新"; return 1; }
+    api="https://api.github.com/repos/$GH_REPO/releases/latest"
+    r=$(http_get "$api" 2>/dev/null)
+    if [ -z "$r" ]; then
+        echo "查询 GitHub 失败（api.github.com 可能不通，检查代理/网络）"
+        return 1
+    fi
+    tag=$(printf '%s' "$r" | grep -o '"tag_name":[^,]*' | head -n1 | sed 's/.*"\(.*\)"/\1/')
+    url=$(printf '%s' "$r" | grep -o '"browser_download_url":[^,]*' | head -n1 | sed 's/.*"\(.*\)"/\1/')
+    [ -n "$tag" ] || { echo "没解析到版本号，GitHub 返回的内容不对"; return 1; }
+    cur=$(version)
+    new=0
+    [ "v$cur" = "$tag" ] || new=1
+    mkdir -p "$UPD"
+    echo "$tag" > "$UPD/tag"
+    echo "$url" > "$UPD/url"
+    echo "$new" > "$UPD/new"
+    echo "cur=$cur"
+    echo "latest=${tag#v}"
+    echo "new=$new"
+    echo "url=$url"
+}
+
+# 下载并交给 KernelSU/Magisk 安装。装到 modules_update，重启后生效。
+update_install() {
+    url=${1:-$(cat "$UPD/url" 2>/dev/null)}
+    [ -n "$url" ] || { echo "没有下载地址，先执行 o2p update check"; return 1; }
+    have_http || { echo "设备上没有 curl / busybox，请用浏览器打开 Releases 手动下载"; return 1; }
+    mkdir -p "$UPD"
+    echo "下载中…"
+    http_download "$url" "$UPD/module.zip" || { echo "下载失败（网络或代理问题）"; return 1; }
+    # zip 头是 PK\x03\x04，坏包别交给安装器
+    od -An -N4 -tx1 "$UPD/module.zip" 2>/dev/null | grep -qi '50 4b 03 04' || {
+        echo "下载到的不是 zip，可能被网络劫持或代理改成错误页"; rm -f "$UPD/module.zip"; return 1;
+    }
+    # ksud 不一定在 PATH 里，KernelSU 的实现在 /data/adb/ksud；Magisk 同理
+    KS=
+    command -v ksud >/dev/null 2>&1 && KS=ksud
+    [ -n "$KS" ] || { [ -x /data/adb/ksud ] && KS=/data/adb/ksud; }
+    MG=
+    command -v magisk >/dev/null 2>&1 && MG=magisk
+    [ -n "$MG" ] || { [ -x /data/adb/magisk/magisk ] && MG=/data/adb/magisk/magisk; }
+
+    if [ -n "$KS" ]; then
+        "$KS" module install "$UPD/module.zip" || { echo "ksud 安装失败"; return 1; }
+    elif [ -n "$MG" ]; then
+        "$MG" --install-module "$UPD/module.zip" || { echo "magisk 安装失败"; return 1; }
+    else
+        echo "找不到 ksud / magisk，包已下到 $UPD/module.zip，去管理器里手动安装"
+        return 1
+    fi
+    rm -f "$UPD/module.zip"
+    # 装过了就把「有新版本」清掉，否则重启前界面一直提示更新
+    echo 0 > "$UPD/new"
+    echo "已安装，重启后生效"
+}
+
+# 自动更新默认关（手动检查）。开了之后守护每 10 分钟问一次到点没有，
+# 到点就查、有新版本直接下载安装，全程无人值守。
+UPAUTO=$DATA/update/auto
+UPINT=$DATA/update/interval
+
+update_auto_state() {
+    [ "$(cat "$UPAUTO" 2>/dev/null)" = "on" ] && echo 1 || echo 0
+}
+
+# 间隔以小时为单位，只接受几个固定档位，免得界面传进来奇怪的数字
+update_interval() {
+    v=$(cat "$UPINT" 2>/dev/null)
+    case "$v" in
+        6|12|24|168) echo "$v" ;;
+        *)           echo 6 ;;
+    esac
+}
+
+set_update_auto() {
+    mkdir -p "$UPD"
+    case "$1" in
+        on|ON|1)   echo on  > "$UPAUTO"; echo "自动更新已开启（每 $(update_interval) 小时检查一次）" ;;
+        off|OFF|0) echo off > "$UPAUTO"; echo "自动更新已关闭，只能用「检查」手动查" ;;
+        *) echo "用法： o2p update auto on|off" ;;
+    esac
+}
+
+set_update_interval() {
+    mkdir -p "$UPD"
+    case "$1" in
+        6|12|24|168) echo "$1" > "$UPINT"; echo "自动更新间隔：每 $1 小时" ;;
+        *) echo "用法： o2p update interval 6|12|24|168（小时）" ;;
+    esac
+}
+
+# 守护调用的入口：没开自动更新、或者还没到点，直接返回
+update_run() {
+    [ "$(update_auto_state)" = "1" ] || return 0
+    mkdir -p "$UPD"
+    now=$(date +%s)
+    last=$(cat "$UPD/last" 2>/dev/null)
+    if [ -n "$last" ] && [ $((now - last)) -lt $(( $(update_interval) * 3600 )) ]; then
+        return 0
+    fi
+    # 先落时间戳：网络挂了也不会每分钟重试，等下一个周期
+    echo "$now" > "$UPD/last"
+    update_check >/dev/null 2>&1 || return 0
+    [ "$(cat "$UPD/new" 2>/dev/null)" = "1" ] || return 0
+    if update_install >/dev/null 2>&1; then
+        echo "$(date '+%F %T') 自动更新已安装 $(cat "$UPD/tag" 2>/dev/null)，重启后生效" >> "$SUPLOG"
+        notify_push
+    else
+        echo "$(date '+%F %T') 自动更新失败，看 o2p update check" >> "$SUPLOG"
+    fi
+}
+
 # 脱离调用者的进程组。从 KernelSU 模块页点「启动」时，ksu.exec 起的 shell 属于
 # 管理器的进程组，划掉管理器后台 Android 会 kill(-pgid)，nohup 只挡 SIGHUP 挡不住
 # 组信号，客户端就跟着一起死。setsid 让它自成会话（pgid = 自己的 pid），
@@ -165,6 +376,7 @@ start() {
         echo "启动失败，看日志： o2p log"
     fi
     refresh_desc
+    notify_push
 }
 
 stop() {
@@ -181,6 +393,7 @@ stop() {
     sleep 1
     echo "已停止"
     refresh_desc
+    notify_push
 }
 
 status() {
@@ -229,8 +442,12 @@ net_info() {
 
 # 给 WebUI 用的机器可读输出，每行 key=value。
 # 第一行固定 ok=1：界面靠它判断「脚本本身跑通没有」，跟业务状态无关
+# 传 fast 时只返回会变的那几个字段（进程/连接/节点/最新一行日志），
+# 界面 5 秒轮询用这个：网卡和日志解析每次都要 grep + tail，3 秒跑一次太费。
 state() {
     ensure_cfg
+    fast=0
+    [ "$1" = "fast" ] && fast=1
     echo "ok=1"
     p=$(running)
     if [ -n "$p" ]; then
@@ -256,23 +473,32 @@ state() {
         fi
     fi
     echo "ver=$(app_version)"
-    echo "mver=$(version)"
     echo "node=$(field Node)"
+    echo "sb=$(field ShareBandwidth)"
+    echo "last=$(tail -n 1 "$DATA/log/openp2p.log" 2>/dev/null | tr -d '\r')"
+    if [ "$fast" = "1" ]; then
+        return 0
+    fi
+    echo "mver=$(version)"
     tk=$(field Token)
     echo "token=$tk"
-    echo "sb=$(field ShareBandwidth)"
     echo "autostart=$(autostart_state)"
+    echo "notify=$(notify_state)"
     echo "insecure=$(field TLSInsecureSkipVerify)"
     net_info
     echo "lan=$(lan_ip)"
     echo "pub4=$pub4"
     echo "pub6=$pub6"
+    echo "net=1"
     # 折叠状态下露一行日志，界面不至于空着
-    echo "last=$(tail -n 1 "$DATA/log/openp2p.log" 2>/dev/null | tr -d '\r')"
     apps=$(grep -c '"AppName"' "$CFG" 2>/dev/null)
     echo "rules=${apps:-0}"
     echo "cfg=$CFG"
     echo "daemon=$(daemon_pid || echo '')"
+    echo "updnew=$(cat "$UPD/new" 2>/dev/null)"
+    echo "updtag=$(cat "$UPD/tag" 2>/dev/null)"
+    echo "updauto=$(update_auto_state)"
+    echo "updint=$(update_interval)"
 }
 
 # 机型名：ro.product.marketname 是厂商公开叫法（Xiaomi 14），
@@ -529,7 +755,7 @@ diag() {
 
 case "${1:-status}" in
     status)     status ;;
-    state)      state ;;
+    state)      state "$2" ;;
     start)      start ;;
     stop)       stop ;;
     restart)    stop; sleep 1; start ;;
@@ -539,12 +765,24 @@ case "${1:-status}" in
     node)       set_node "$2" ;;
     link)       link_up ;;        # 内部用：守护判断连接是否活着，0=通 1=断
     autostart)  set_autostart "$2" ;;
+    notify)     set_notify "$2" ;;
+    notify-push) notify_push ;;   # 内部用：守护在状态变化时刷新通知
+    rotate)     logrotate ;;      # 内部用：日志回收
+    update)
+        case "$2" in
+            check)    update_check ;;
+            install)  update_install "$3" ;;
+            auto)     set_update_auto "$3" ;;
+            interval) set_update_interval "$3" ;;
+            run)      update_run ;;      # 内部用：守护按间隔调
+            *)        echo "用法： o2p update check|install|auto on|off|interval <小时>|run" ;;
+        esac ;;
     log)        show_log "$2" ;;
     clearlog)   clear_log ;;
     export)     do_export ;;
     diag)       diag ;;
     config)     cat "$CFG" ;;
     *)
-        echo "用法: o2p <status|state|start|stop|restart|token <TOKEN>|node <名字>|node auto|autostart on|off|log [行数]|clearlog|export|diag|config>"
+        echo "用法: o2p <status|state [fast]|start|stop|restart|token <TOKEN>|node <名字>|node auto|autostart on|off|notify on|off|update check|update install|log [行数]|clearlog|export|diag|config>"
         ;;
 esac
