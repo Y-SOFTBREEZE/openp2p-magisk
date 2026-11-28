@@ -239,6 +239,7 @@ logrotate() {
 # ---------------------------------------------------------------- 模块更新
 GH_REPO=Y-SOFTBREEZE/openp2p-magisk
 UPD=$DATA/update
+GHERR=$UPD/err
 
 # Android 上没有 wget，curl 看 ROM。小米这套一般有 /system/bin/curl，
 # 没有的话试 busybox，再没有就只能让用户用浏览器下。
@@ -248,38 +249,93 @@ have_http() {
     return 1
 }
 
-http_get() {
+# 取一个 URL 的内容。先按正常证书校验请求，失败再退回 -k：
+# 部分 Android 上 /etc/ssl/certs 不存在或为空，curl 拿不到根证书，所有 https 都会
+# 报 "unable to get local issuer certificate"，跟网络通不通没关系（浏览器带自己的根证书，
+# 所以网页能开、curl 不能）。下载下来的包后面还会校验 zip 头，退一步可接受。
+# 失败原因留在 $GHERR，update_check 原样贴出来。
+fetch() {
+    : > "$GHERR" 2>/dev/null
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --max-time 20 "$1"
-    else
-        busybox wget -q -O - "$1"
+        curl -fsSL --max-time 12 "$1" 2>"$GHERR" && return 0
+        # 只有证书问题才值得不带校验重试，网络超时没必要再来一轮 12 秒
+        grep -qi 'certificate\|SSL' "$GHERR" 2>/dev/null || return 1
+        curl -fsSLk --max-time 12 "$1" 2>"$GHERR"
+        return $?
     fi
+    busybox wget -q -O - "$1" 2>"$GHERR"
 }
 
 http_download() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --max-time 300 -o "$2" "$1"
-    else
-        busybox wget -q -O "$2" "$1"
+        curl -fL --max-time 300 -o "$2" "$1" 2>"$GHERR" && return 0
+        curl -fLk --max-time 300 -o "$2" "$1" 2>"$GHERR"
+        return $?
     fi
+    busybox wget -q -O "$2" "$1" 2>"$GHERR"
 }
 
-# 只解析 latest 里第一个 tag_name 和第一个 zip 资产地址，够用且不依赖 jq
+gh_err() {
+    [ -s "$GHERR" ] || { printf '%s' "没有返回内容"; return; }
+    tr -d '\r' < "$GHERR" | tail -n 2 | tr '\n' ' '
+}
+
+# GitHub 网页 /releases/latest 会 302 到 /releases/tag/vX.Y.Z-rN。api.github.com
+# 在大陆经常被单独阻断（github.com 网页照样能开），所以网页这条是主要路径。
+web_tag() {
+    if command -v curl >/dev/null 2>&1; then
+        loc=$(curl -sSLI -o /dev/null -w '%{url_effective}' --max-time 12 \
+              "https://github.com/$GH_REPO/releases/latest" 2>"$GHERR")
+        if [ -z "$loc" ] && grep -qi 'certificate\|SSL' "$GHERR" 2>/dev/null; then
+            loc=$(curl -sSLIk -o /dev/null -w '%{url_effective}' --max-time 12 \
+                  "https://github.com/$GH_REPO/releases/latest" 2>"$GHERR")
+        fi
+    else
+        loc=$(busybox wget -S -O /dev/null "https://github.com/$GH_REPO/releases/latest" 2>&1 \
+              | tr -d '\r' | grep -i '^ *location:' | tail -n1 | sed 's/^[^:]*:[[:space:]]*//')
+    fi
+    printf '%s' "$loc" | sed -n 's#.*/tag/##p'
+}
+
+# 从 tag 找 zip 资产地址：先解析 expanded_assets 页（不需要 API、不需要认证），
+# 解析不到就按 build.sh 的命名规则拼（openp2p-<上游版本>-module.zip）。
+web_zip() {
+    t=$1
+    html=$(fetch "https://github.com/$GH_REPO/releases/expanded_assets/$t" 2>/dev/null)
+    if [ -n "$html" ]; then
+        u=$(printf '%s' "$html" | grep -o "/$GH_REPO/releases/download/[^\"' ]*\.zip" | head -n1)
+        [ -n "$u" ] && { echo "https://github.com$u"; return 0; }
+    fi
+    v=${t#v}
+    v=${v%-r*}
+    echo "https://github.com/$GH_REPO/releases/download/$t/openp2p-$v-module.zip"
+}
+
+# 先走网页（大陆网络下 github.com 比 api.github.com 通得多），不行再退 API。
 update_check() {
     have_http || { echo "设备上没有 curl / busybox，无法联网检查更新"; return 1; }
-    api="https://api.github.com/repos/$GH_REPO/releases/latest"
-    r=$(http_get "$api" 2>/dev/null)
-    if [ -z "$r" ]; then
-        echo "查询 GitHub 失败（api.github.com 可能不通，检查代理/网络）"
+    mkdir -p "$UPD"
+    tag=
+    url=
+    tag=$(web_tag)
+    if [ -z "$tag" ]; then
+        # 网页路径不通时再问一次 API（有 token 代理的环境下 API 反而更快）
+        r=$(fetch "https://api.github.com/repos/$GH_REPO/releases/latest") || r=
+        if [ -n "$r" ]; then
+            tag=$(printf '%s' "$r" | grep -o '"tag_name":[^,]*' | head -n1 | sed 's/.*"\(.*\)"/\1/')
+            url=$(printf '%s' "$r" | grep -o '"browser_download_url":[^,]*' | head -n1 | sed 's/.*"\(.*\)"/\1/')
+        fi
+    fi
+    if [ -z "$tag" ]; then
+        echo "查询 GitHub 失败：$(gh_err)"
         return 1
     fi
-    tag=$(printf '%s' "$r" | grep -o '"tag_name":[^,]*' | head -n1 | sed 's/.*"\(.*\)"/\1/')
-    url=$(printf '%s' "$r" | grep -o '"browser_download_url":[^,]*' | head -n1 | sed 's/.*"\(.*\)"/\1/')
-    [ -n "$tag" ] || { echo "没解析到版本号，GitHub 返回的内容不对"; return 1; }
+    if [ -z "$url" ]; then
+        url=$(web_zip "$tag")
+    fi
     cur=$(version)
     new=0
     [ "v$cur" = "$tag" ] || new=1
-    mkdir -p "$UPD"
     echo "$tag" > "$UPD/tag"
     echo "$url" > "$UPD/url"
     echo "$new" > "$UPD/new"

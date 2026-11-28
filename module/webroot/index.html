@@ -747,7 +747,7 @@
     updBusy = true;
     upd.disabled = true;
     if (!silent) { updVal.textContent = '检查中…'; updVal.className = 'tval'; }
-    return o2p('update check', 40000).then(function (r) {
+    return o2p('update check', 60000).then(function (r) {
       updBusy = false;
       upd.disabled = false;
       var m = parseState(r.out || '');
