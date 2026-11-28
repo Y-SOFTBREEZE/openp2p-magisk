@@ -270,6 +270,8 @@ notify_probe() {
     rm -f "$UICF"
     ci=$(ui_intent 2>/dev/null)
     echo "点通知跳转：${ci:-没找到管理器包名}"
+    dp=$(daemon_pid 2>/dev/null)
+    echo "守护进程：${dp:+pid=$dp}${dp:-没在运行，常驻通知不会自己刷新}"
     rm -f "$NOTIFBODY"
     command -v cmd >/dev/null 2>&1 || { echo "系统里没有 cmd，这个 ROM 发不了通知"; return 1; }
     # root 发出的通知走 shell_cmd 渠道，渠道 importance=0 时通知会被直接丢掉
@@ -616,8 +618,9 @@ start() {
         return 0
     fi
     if [ -n "$(running)" ]; then
-        echo "已在运行 (pid $(running))"
-        return 0
+        # 客户端活着但守护没了：通知不会刷新、掉线也没人重拉，等于半死
+        pkill -f "$BIN" 2>/dev/null
+        sleep 1
     fi
     mkdir -p "$DATA/log" "$DATA/run"
     rm -f "$DATA/run/stopped" "$OFF"

@@ -16,7 +16,7 @@
 - **常驻通知**开关（默认开），开启后通知栏常驻一条连接状态，详见下面「常驻通知」一节
 - **模块更新**一行：检查新版本，查到后一键下载安装，重启生效。目前只有手动检查，没有定时自动更新
 - 页面开着时每 5 秒自己刷一次状态，不用手动点；每 30 秒拉一次完整信息（网卡、版本号）
-- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r20`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
+- 页脚是 GitHub 图标（点开 Releases 页）和模块修订号 `v3.25.14-r21`——右上角那个 `v3.25.14` 是 openp2p 的版本，`-rN` 才是我们这层脚本/界面的版本
 
 模块列表里那一行描述会跟着状态变：`[运行中] Xiaomi 14 · v3.25.14`、`[已停止]`、`[未配置 Token]`，不用点进去也知道跑没跑。
 
@@ -179,6 +179,8 @@ CLASSPATH=/data/adb/modules/openp2p/notify.dex app_process /system/bin o2p.Notif
 - contentIntent 指向管理器主界面，**点通知直接进模块页**
 - 客户端停止 / 关闭开关时 `o2p.Notify --cancel` 撤掉，不会留一条假的「运行中」
 
+拿 Context 依次试两条：`ContextImpl.createSystemContext`（轻，只建 Context，不 attach 进程）、`ActivityThread.systemMain`（会走 attach，在非 system_server 进程里常抛 `Unable to create application`）。都失败就完全绕开 Context，用 binder 直接调 `INotificationManager`（自己建静音渠道 + 手工构造 Notification），通知照样常驻，只是点它不跳转——PendingIntent 必须要 Context。
+
 源码在 `tools/notify/o2p/Notify.java`，重新编译：`scripts/build-notify.sh`（需要 JDK + Android SDK build-tools，产物是 `module/notify.dex`）。
 
 **2. 退回 `cmd notification post`**
@@ -226,7 +228,7 @@ https 请求先做正常证书校验，只有报证书错误（`/etc/ssl/certs` 
 - 下载走设备的 `curl`，没有就试 `busybox wget`；两个都没有会在界面直接说明，只能去 Releases 页手动下
 - 用 `curl` 前先校验下载到的文件头是 `PK\x03\x04`，防止拿到代理的错误页
 
-这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r20`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
+这个仓库自己的版本号是 `上游版本-rN`（`3.25.14-r21`），`o2p update check` 比的是完整 tag，所以只改了脚本或界面也会提示更新。
 
 ## 卸载
 
