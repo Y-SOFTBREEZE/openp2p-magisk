@@ -128,17 +128,38 @@ daemon_pid() {
 # 它不支持 contentIntent，点通知不会回到模块页，但用来一眼看连接状态够了。
 NOTIF=$DATA/notify
 NTAG=openp2p
+NOTIFBODY=$DATA/run/notify_body
+NMSG=
 
 notify_state() {
     [ "$(cat "$NOTIF" 2>/dev/null)" = "off" ] && echo 0 || echo 1
 }
 
-# 每次调用覆盖同 tag 的同一条通知，所以不会堆积
+# 真正发一条。系统接受返回 0，否则把报错留在 NMSG 里。
+# -o（ongoing）是 Android 13+ 才有的选项，老系统会报错，退回去发一条可划掉的。
+notify_post() {
+    e=$(cmd notification post -S bigtext -t OpenP2P -o "$NTAG" "$1" 2>&1) && return 0
+    e2=$(cmd notification post -S bigtext -t OpenP2P "$NTAG" "$1" 2>&1) && return 0
+    # 有的 ROM 只认最朴素的 post <tag> <text>
+    e3=$(cmd notification post "$NTAG" "$1" 2>&1) && return 0
+    NMSG=$(printf '%s' "${e3:-${e2:-$e}}" | tr -d '\r' | tail -n 2 | tr '\n' ' ')
+    [ -n "$NMSG" ] || NMSG="通知没发出去"
+    return 1
+}
+
+# force 时不管内容变没变都发（用户刚点开关要立刻见到）。
+# Android 12 及以下没有 ongoing，重复 POST 会再响一声，所以状态文字没变就不重发。
 notify_push() {
+    NMSG=
     [ "$(notify_state)" = "1" ] || return 0
-    command -v cmd >/dev/null 2>&1 || return 0
+    if ! command -v cmd >/dev/null 2>&1; then
+        NMSG="系统里没有 cmd 命令，发不了通知"
+        return 1
+    fi
     if [ -z "$(running)" ]; then
         cmd notification cancel "$NTAG" >/dev/null 2>&1
+        rm -f "$NOTIFBODY"
+        NMSG="客户端没在运行，启动后会发"
         return 0
     fi
     if link_up; then
@@ -155,17 +176,42 @@ notify_push() {
             body="正在连接…"
         fi
     fi
-    # -o（ongoing）是 Android 13+ 才有的选项，老系统退回去发一条可划掉的
-    cmd notification post -S bigtext -t OpenP2P -o "$NTAG" "$body" >/dev/null 2>&1 && return 0
-    cmd notification post -S bigtext -t OpenP2P "$NTAG" "$body" >/dev/null 2>&1
-    return 0
+    if [ "$1" != "force" ] && [ "$(cat "$NOTIFBODY" 2>/dev/null)" = "$body" ]; then
+        NMSG="通知已是最新，没重发"
+        return 0
+    fi
+    if notify_post "$body"; then
+        echo "$body" > "$NOTIFBODY"
+        NMSG="通知已发出"
+        return 0
+    fi
+    return 1
 }
 
 set_notify() {
+    mkdir -p "$DATA/run"
     case "$1" in
-        on|ON|1)   echo on  > "$NOTIF"; notify_push; echo "常驻通知已开启" ;;
-        off|OFF|0) echo off > "$NOTIF"; cmd notification cancel "$NTAG" >/dev/null 2>&1; echo "常驻通知已关闭" ;;
-        *) echo "用法： o2p notify on|off" ;;
+        on|ON|1)
+            echo on > "$NOTIF"
+            rm -f "$NOTIFBODY"
+            if notify_push force; then
+                echo "常驻通知已开启"
+            else
+                echo "常驻通知已开启，但没发出去"
+            fi
+            echo "$NMSG"
+            ;;
+        off|OFF|0)
+            echo off > "$NOTIF"
+            cmd notification cancel "$NTAG" >/dev/null 2>&1
+            rm -f "$NOTIFBODY"
+            echo "常驻通知已关闭"
+            ;;
+        test)
+            if notify_push force; then echo "测试通知已发出"; else echo "测试通知发送失败"; fi
+            echo "$NMSG"
+            ;;
+        *) echo "用法： o2p notify on|off|test" ;;
     esac
 }
 
@@ -275,62 +321,6 @@ update_install() {
     # 装过了就把「有新版本」清掉，否则重启前界面一直提示更新
     echo 0 > "$UPD/new"
     echo "已安装，重启后生效"
-}
-
-# 自动更新默认关（手动检查）。开了之后守护每 10 分钟问一次到点没有，
-# 到点就查、有新版本直接下载安装，全程无人值守。
-UPAUTO=$DATA/update/auto
-UPINT=$DATA/update/interval
-
-update_auto_state() {
-    [ "$(cat "$UPAUTO" 2>/dev/null)" = "on" ] && echo 1 || echo 0
-}
-
-# 间隔以小时为单位，只接受几个固定档位，免得界面传进来奇怪的数字
-update_interval() {
-    v=$(cat "$UPINT" 2>/dev/null)
-    case "$v" in
-        6|12|24|168) echo "$v" ;;
-        *)           echo 6 ;;
-    esac
-}
-
-set_update_auto() {
-    mkdir -p "$UPD"
-    case "$1" in
-        on|ON|1)   echo on  > "$UPAUTO"; echo "自动更新已开启（每 $(update_interval) 小时检查一次）" ;;
-        off|OFF|0) echo off > "$UPAUTO"; echo "自动更新已关闭，只能用「检查」手动查" ;;
-        *) echo "用法： o2p update auto on|off" ;;
-    esac
-}
-
-set_update_interval() {
-    mkdir -p "$UPD"
-    case "$1" in
-        6|12|24|168) echo "$1" > "$UPINT"; echo "自动更新间隔：每 $1 小时" ;;
-        *) echo "用法： o2p update interval 6|12|24|168（小时）" ;;
-    esac
-}
-
-# 守护调用的入口：没开自动更新、或者还没到点，直接返回
-update_run() {
-    [ "$(update_auto_state)" = "1" ] || return 0
-    mkdir -p "$UPD"
-    now=$(date +%s)
-    last=$(cat "$UPD/last" 2>/dev/null)
-    if [ -n "$last" ] && [ $((now - last)) -lt $(( $(update_interval) * 3600 )) ]; then
-        return 0
-    fi
-    # 先落时间戳：网络挂了也不会每分钟重试，等下一个周期
-    echo "$now" > "$UPD/last"
-    update_check >/dev/null 2>&1 || return 0
-    [ "$(cat "$UPD/new" 2>/dev/null)" = "1" ] || return 0
-    if update_install >/dev/null 2>&1; then
-        echo "$(date '+%F %T') 自动更新已安装 $(cat "$UPD/tag" 2>/dev/null)，重启后生效" >> "$SUPLOG"
-        notify_push
-    else
-        echo "$(date '+%F %T') 自动更新失败，看 o2p update check" >> "$SUPLOG"
-    fi
 }
 
 # 脱离调用者的进程组。从 KernelSU 模块页点「启动」时，ksu.exec 起的 shell 属于
@@ -497,8 +487,6 @@ state() {
     echo "daemon=$(daemon_pid || echo '')"
     echo "updnew=$(cat "$UPD/new" 2>/dev/null)"
     echo "updtag=$(cat "$UPD/tag" 2>/dev/null)"
-    echo "updauto=$(update_auto_state)"
-    echo "updint=$(update_interval)"
 }
 
 # 机型名：ro.product.marketname 是厂商公开叫法（Xiaomi 14），
@@ -772,10 +760,7 @@ case "${1:-status}" in
         case "$2" in
             check)    update_check ;;
             install)  update_install "$3" ;;
-            auto)     set_update_auto "$3" ;;
-            interval) set_update_interval "$3" ;;
-            run)      update_run ;;      # 内部用：守护按间隔调
-            *)        echo "用法： o2p update check|install|auto on|off|interval <小时>|run" ;;
+            *)        echo "用法： o2p update check|install" ;;
         esac ;;
     log)        show_log "$2" ;;
     clearlog)   clear_log ;;
@@ -783,6 +768,6 @@ case "${1:-status}" in
     diag)       diag ;;
     config)     cat "$CFG" ;;
     *)
-        echo "用法: o2p <status|state [fast]|start|stop|restart|token <TOKEN>|node <名字>|node auto|autostart on|off|notify on|off|update check|update install|log [行数]|clearlog|export|diag|config>"
+        echo "用法: o2p <status|state [fast]|start|stop|restart|token <TOKEN>|node <名字>|node auto|autostart on|off|notify on|off|test|update check|update install|log [行数]|clearlog|export|diag|config>"
         ;;
 esac

@@ -55,7 +55,9 @@
   .auto{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim)}
 
   .sw{position:relative;display:inline-block;width:44px;height:25px;flex:none}
-  .sw input{position:absolute;width:0;height:0;opacity:0}
+  /* checkbox 铺满整个开关并压在最上层，点击才落得到 input 上（之前是 0×0，点不到） */
+  .sw input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;z-index:2;cursor:pointer;
+            -webkit-appearance:none;appearance:none}
   .sw i{position:absolute;inset:0;background:var(--off);border-radius:999px;transition:background .18s}
   .sw i::after{content:"";position:absolute;left:3px;top:3px;width:19px;height:19px;border-radius:50%;
                background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .18s}
@@ -291,16 +293,6 @@
       <span class="tval" id="updval"></span>
       <button class="sbtn sm" id="upd" type="button">检查</button>
     </div>
-    <div class="trow">
-      <span class="tlbl">自动更新</span>
-      <select class="tsel" id="updint" aria-label="自动更新间隔">
-        <option value="6">每 6 小时</option>
-        <option value="12">每 12 小时</option>
-        <option value="24">每天</option>
-        <option value="168">每周</option>
-      </select>
-      <span class="sw"><input type="checkbox" id="updauto"><i></i></span>
-    </div>
   </section>
 
   <button class="linkbtn" id="mgmt" type="button">
@@ -360,7 +352,6 @@
   var dot = $('dot'), runText = $('runText'), ver = $('ver'), node = $('node'),
       meta = $('meta'), logEl = $('log'), tk = $('tk'), nm = $('nm'), busy = $('busy'), autoEl = $('auto'),
       notifEl = $('notif'), upd = $('upd'), updVal = $('updval'),
-      updAuto = $('updauto'), updInt = $('updint'),
       nrow = $('nrow'), nedit = $('nedit'),
       logWrap = $('logwrap'), logToggle = $('logtoggle'), preview = $('preview');
 
@@ -530,9 +521,6 @@
     $('mver').textContent = s.mver ? '模块 v' + s.mver : '';
     autoEl.checked = s.autostart !== '0';
     notifEl.checked = s.notify !== '0';
-    updAuto.checked = s.updauto === '1';
-    updInt.value = s.updint || '6';
-    updInt.disabled = !updAuto.checked;
     syncEye();
     syncUpd(s);
   }
@@ -572,15 +560,11 @@
 
   function setLocked(v) {
     ['save', 'start', 'stop', 'restart', 'reload', 'clear', 'diag', 'export', 'auto', 'notif',
-     'updauto', 'updint', 'pen', 'nmok', 'nmno'].forEach(function (id) {
+     'pen', 'nmok', 'nmno'].forEach(function (id) {
       $(id).disabled = v;
     });
     upd.disabled = v || updBusy;
-    if (!v) {
-      syncActions();
-      // 关掉自动更新时，间隔选择器跟着灰掉
-      updInt.disabled = !updAuto.checked;
-    }
+    if (!v) { syncActions(); }
   }
 
   var loading = false;
@@ -751,24 +735,11 @@
     act('autostart ' + (on ? 'on' : 'off'), '保存设置');
   });
 
-  // 常驻通知：写标记 + 立刻发/撤一条，不用重启客户端
+  // 常驻通知：写标记 + 立刻发/撤一条，不用重启客户端。开关的开/关结果由 o2p 直接回显
   notifEl.addEventListener('change', function () {
     var on = notifEl.checked;
     if (running) { notifEl.checked = !on; return; }
     act('notify ' + (on ? 'on' : 'off'), '保存设置');
-  });
-
-  // 自动更新默认关。开了以后守护按间隔自己查、自己装，重启才生效
-  updAuto.addEventListener('change', function () {
-    var on = updAuto.checked;
-    if (running) { updAuto.checked = !on; return; }
-    updInt.disabled = !on;
-    act('update auto ' + (on ? 'on' : 'off'), '保存设置');
-  });
-
-  updInt.addEventListener('change', function () {
-    if (running) { return; }
-    act('update interval ' + updInt.value, '保存设置');
   });
 
   function checkUpd(silent) {

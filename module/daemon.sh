@@ -139,10 +139,6 @@ while [ ! -f "$STOPF" ]; do
         # 断开时长要跟着走，30 秒刷一次通知；日志回收一分钟看一次就够
         if [ $((tick % 3)) = 0 ]; then o2p_call notify-push; fi
         if [ $((tick % 6)) = 0 ]; then o2p_call rotate; fi
-        # 每 10 分钟问一次自动更新到点没有。放后台跑，别让 curl 拖住健康检查
-        if [ $((tick % 60)) = 0 ] && [ -n "$O2P" ]; then
-            "$O2P" update run >/dev/null 2>&1 &
-        fi
     done
     wait "$CPID"
     rc=$?
