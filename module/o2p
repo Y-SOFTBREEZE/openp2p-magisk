@@ -142,9 +142,60 @@ notify_post() {
     e2=$(cmd notification post -S bigtext -t OpenP2P "$NTAG" "$1" 2>&1) && return 0
     # 有的 ROM 只认最朴素的 post <tag> <text>
     e3=$(cmd notification post "$NTAG" "$1" 2>&1) && return 0
-    NMSG=$(printf '%s' "${e3:-${e2:-$e}}" | tr -d '\r' | tail -n 2 | tr '\n' ' ')
+    # 还有的只在显式指定用户时才发得出去
+    e4=$(cmd --user 0 notification post -S bigtext -t OpenP2P "$NTAG" "$1" 2>&1) && return 0
+    NMSG=$(printf '%s' "${e4:-${e3:-${e2:-$e}}}" | tr -d '\r' | tail -n 2 | tr '\n' ' ')
     [ -n "$NMSG" ] || NMSG="通知没发出去"
     return 1
+}
+
+# 自检：四种写法各试一遍，再问系统里到底有没有这条记录。
+# 能分开「发不出去」和「发到了但被 ROM 藏起来」这两种情况。
+notify_probe() {
+    body="OpenP2P 通知测试 $(date '+%H:%M')"
+    echo "uid=$(id -u)"
+    command -v cmd >/dev/null 2>&1 || { echo "系统里没有 cmd，这个 ROM 发不了通知"; return 1; }
+    # MIUI / HyperOS 有时把 shell（甚至 android 包）的通知权限设成 deny/ignore，
+    # 命令照样返回 0，通知栏什么都没有。这里先看一眼，被关了就改成 allow。
+    for pkg in android com.android.shell; do
+        v=$(cmd appops get "$pkg" POST_NOTIFICATION 2>/dev/null | tr -d '\r' \
+            | grep -o 'allow\|deny\|ignore\|default' | head -n1)
+        echo "appops $pkg POST_NOTIFICATION = ${v:-查不到}"
+        if [ "$v" = "deny" ] || [ "$v" = "ignore" ]; then
+            cmd appops set "$pkg" POST_NOTIFICATION allow >/dev/null 2>&1 && echo "  已改成 allow，再试一次"
+        fi
+    done
+    ok=1
+    p() {
+        d=$1; shift
+        o=$(cmd "$@" 2>&1); rc=$?
+        printf '%s -> rc=%s %s\n' "$d" "$rc" "$(printf '%s' "$o" | tr -d '\r' | tr '\n' ' ')"
+        return $rc
+    }
+    if p "post -o" notification post -S bigtext -t OpenP2P -o "$NTAG" "$body"; then ok=0; fi
+    if [ "$ok" = 1 ]; then
+        if p "post" notification post -S bigtext -t OpenP2P "$NTAG" "$body"; then ok=0; fi
+    fi
+    if [ "$ok" = 1 ]; then
+        if p "post 朴素" notification post "$NTAG" "$body"; then ok=0; fi
+    fi
+    if [ "$ok" = 1 ]; then
+        if p "post --user 0" --user 0 notification post -S bigtext -t OpenP2P "$NTAG" "$body"; then ok=0; fi
+    fi
+    n=0
+    if command -v dumpsys >/dev/null 2>&1; then
+        n=$(dumpsys notification --noredact 2>/dev/null | grep -c 'OpenP2P')
+    fi
+    echo "系统里带 OpenP2P 的通知记录：${n} 条"
+    if [ "$ok" = 0 ]; then
+        if [ "${n:-0}" -gt 0 ]; then
+            echo "通知进了系统，看不到就是被系统折叠或关了通知权限"
+        else
+            echo "命令返回成功，但系统里查不到这条通知"
+        fi
+    else
+        echo "四种写法都失败，这台 ROM 不允许 shell 发通知"
+    fi
 }
 
 # force 时不管内容变没变都发（用户刚点开关要立刻见到）。
@@ -207,10 +258,7 @@ set_notify() {
             rm -f "$NOTIFBODY"
             echo "常驻通知已关闭"
             ;;
-        test)
-            if notify_push force; then echo "测试通知已发出"; else echo "测试通知发送失败"; fi
-            echo "$NMSG"
-            ;;
+        test)      notify_probe ;;
         *) echo "用法： o2p notify on|off|test" ;;
     esac
 }
